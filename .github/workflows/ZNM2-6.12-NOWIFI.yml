@@ -15,7 +15,9 @@ env:
   REPO_BRANCH: 25.12-nss
   CONFIG_FILE: configs/znm2-6.12-nowifi.config
   DIY_SCRIPT: znm2-script.sh
-  CLASH_KERNEL: amd64
+  # 固定官方 ARM64 稳定版和压缩包摘要，升级核心时一并更新。
+  MIHOMO_VERSION: v1.19.36
+  MIHOMO_SHA256: 8ded8c0519e8c10cecdc0e41f1317e798c47947f7337c91a562600ab3ce60925
   CACHE_TOOLCHAIN: true
   UPLOAD_BIN_DIR: false
   # 仅在手动勾选试编译时跳过发布，定时构建照常发布。
@@ -48,7 +50,7 @@ jobs:
         DEBIAN_FRONTEND: noninteractive
       run: |
         sudo bash -c 'bash <(curl -sL https://build-scripts.immortalwrt.org/init_build_environment.sh)'
-        sudo -E apt -yqq install dos2unix
+        sudo -E apt -yqq install dos2unix jq squashfs-tools
         sudo -E apt -yqq install libfuse-dev
         sudo -E apt -yqq autoremove --purge
         sudo -E apt -yqq autoclean
@@ -94,7 +96,7 @@ jobs:
       uses: HiGarfield/cachewrtbuild@main
       with:
         ccache: false
-        mixkey: ${{ env.SOURCE_REPO }}-${{ env.REPO_BRANCH }}-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}
+        mixkey: ${{ env.SOURCE_REPO }}-${{ env.REPO_BRANCH }}-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}-apk
         prefix: ${{ env.OPENWRT_PATH }}
     
     - name: Install Feeds(安装feeds)
@@ -111,12 +113,25 @@ jobs:
         cd $OPENWRT_PATH
         $GITHUB_WORKSPACE/$DIY_SCRIPT
 
+    - name: 预置 OpenClash 的 ARM64 核心
+      run: |
+        # 核验发行包后写入固件覆盖目录，不预置订阅或启用代理。
+        cd "$OPENWRT_PATH"
+        archive="$RUNNER_TEMP/mihomo.gz"
+        curl -fSL --retry 3 -o "$archive" "https://github.com/MetaCubeX/mihomo/releases/download/$MIHOMO_VERSION/mihomo-linux-arm64-$MIHOMO_VERSION.gz"
+        echo "$MIHOMO_SHA256  $archive" | sha256sum -c -
+        gzip -dc "$archive" > "$RUNNER_TEMP/clash_meta"
+        install -Dm755 "$RUNNER_TEMP/clash_meta" files/etc/openclash/core/clash_meta
+
     - name: Download DL Package(下载DL软件包)
       run: |
         cd $OPENWRT_PATH
         make defconfig
-        # 输出上游解析后的机型、软件包格式、无线和有线加速选项，便于核对迁移结果。
-        grep -E '^(# )?CONFIG_(TARGET_qualcommax_ipq60xx_DEVICE_zn_m2|USE_APK|PACKAGE_(opkg|kmod-ath11k|kmod-qca-nss-(dp|drv|drv-pppoe|ecm)))(=| )' .config
+        # 检查实际解析结果，避免上游删除选项后静默构建出错误的固件。
+        for option in TARGET_qualcommax_ipq60xx_DEVICE_zn_m2 USE_APK SIGNED_PACKAGES PACKAGE_luci-app-openclash \
+          PACKAGE_kmod-qca-nss-ecm PACKAGE_kmod-qca-nss-drv-pppoe PACKAGE_nss-firmware-ipq60xx; do
+          grep -Fx "CONFIG_$option=y" .config
+        done
         make download -j8
         find dl -size -1024c -exec ls -l {} \;
         find dl -size -1024c -exec rm -f {} \;
@@ -145,14 +160,55 @@ jobs:
     - name: Organize Files(整理文件)
       if: steps.compile.outputs.status == 'success'
       run: |
-        cd $OPENWRT_PATH/bin/targets/*/*
-        cat sha256sums
-        echo "VERSION_KERNEL=$(find -type f -name "*.manifest" -exec grep -oP '^kernel - \K.*?(?=~|-\d+-)' {} \;)" >> $GITHUB_ENV
-        cp $OPENWRT_PATH/.config build.config
-        mv -f $OPENWRT_PATH/bin/packages/*/*/*.ipk packages
-        tar -zcf Packages.tar.gz packages
-        rm -rf packages feeds.buildinfo version.buildinfo
-        echo "FIRMWARE_PATH=$PWD" >> $GITHUB_ENV
+        set -eo pipefail
+        cd "$OPENWRT_PATH/bin/targets/$DEVICE_TARGET/$DEVICE_SUBTARGET"
+        # 保留上游校验清单引用的构建信息，仅收集目标目录下的普通文件。
+        output="$RUNNER_TEMP/znm2-firmware"
+        mkdir -p "$output"
+        find . -maxdepth 1 -type f -exec cp -t "$output" {} +
+        cp "$OPENWRT_PATH/.config" "$output/build.config"
+
+        # 复用 LibWrt 合并所有源时签名的总索引，解引用软链接后归档实际 APK。
+        cd "$OPENWRT_PATH/staging_dir/packages/$DEVICE_TARGET"
+        "$OPENWRT_PATH/staging_dir/host/bin/apk" adbdump --format json packages.adb |
+          jq -r '(.packages? // .)[] | "\(.name)-\(.version).apk"' | sort > "$RUNNER_TEMP/indexed-apks"
+        printf '%s\n' *.apk | sort | diff -u "$RUNNER_TEMP/indexed-apks" -
+        tar -chzf "$output/Packages.tar.gz" --transform='s,^,packages/,' packages.adb *.apk
+
+        # 校验升级镜像、离线仓库和构建配置，并记录实际输出。
+        cd "$output"
+        sha256sum build.config Packages.tar.gz >> sha256sums
+        sha256sum -c sha256sums
+        echo "FIRMWARE_PATH=$output" >> "$GITHUB_ENV"
+
+    - name: 核对 ZN M2 镜像和软件包清单
+      run: |
+        set -eo pipefail
+        cd "$FIRMWARE_PATH"
+        # 以装入镜像的包为准，检查有线加速、代理及软件包管理器。
+        for pkg in apk-openssl luci-app-openclash ruby ruby-yaml kmod-nft-tproxy kmod-tun \
+          kmod-qca-nss-dp kmod-qca-nss-drv kmod-qca-nss-drv-pppoe kmod-qca-nss-ecm nss-firmware-ipq60xx; do
+          grep "^$pkg - " *-zn_m2.manifest
+        done
+        if grep -E '^(opkg|luci-app-passwall|xray-core|sing-box|shadowsocks-rust-[^ ]+|kmod-ath11k[^ ]*|wpad[^ ]*) - ' *-zn_m2.manifest; then
+          echo "::error::镜像中仍有旧代理、OPKG 或无线组件"
+          exit 1
+        fi
+
+        # 从升级镜像核验核心和软件源配置，并报告只读系统大小。
+        root="$RUNNER_TEMP/znm2.squashfs"
+        tar -xOf *-zn_m2-squashfs-sysupgrade.bin sysupgrade-zn_m2/root > "$root"
+        unsquashfs -cat "$root" etc/openclash/core/clash_meta | cmp - "$RUNNER_TEMP/clash_meta"
+        unsquashfs -cat "$root" etc/apk/repositories.d/distfeeds.list > "$RUNNER_TEMP/distfeeds.list"
+        for feed in targets/qualcommax/ipq60xx/packages packages/aarch64_cortex-a53/{base,luci,packages,routing,telephony}; do
+          grep -F "/$feed/packages.adb" "$RUNNER_TEMP/distfeeds.list" | grep '^https://'
+        done
+        if grep -E '^https://.*/(nss_packages|sqm_scripts_nss|video)/packages\.adb$' "$RUNNER_TEMP/distfeeds.list"; then
+          echo "::error::发现不提供在线 APK 索引的软件源"
+          exit 1
+        fi
+        # 第 20 次试编译的只读文件系统为 54066176 字节，用于对比新旧体积。
+        awk -v size="$(stat -c %s "$root")" 'BEGIN { printf "SquashFS %.2f MiB，较第 20 次构建变化 %+.2f MiB\n", size/1048576, (size-54066176)/1048576 }' >> "$GITHUB_STEP_SUMMARY"
 
     - name: Upload Firmware To Artifact(将固件上传到Artifact)
       if: steps.compile.outputs.status == 'success' && env.FIRMWARE_RELEASE != 'true'
@@ -174,6 +230,7 @@ jobs:
           **This is OpenWrt Firmware for ${{ env.FIRMWARE_TAG }}**
           ### 📒 固件信息(无WIFI)
           - 无WIFI带有线NSS的6.12内核固件
+          - 内置 OpenClash 和 Mihomo ${{ env.MIHOMO_VERSION }}（ARM64），使用 APK 软件包管理器
           - 💻 这是 ${{ env.FIRMWARE_TAG }} 平台使用的 OpenWrt 固件
           - ⚽ 固件源码: ${{ env.REPO_URL }}
           - 💝 源码分支: ${{ env.REPO_BRANCH }}
