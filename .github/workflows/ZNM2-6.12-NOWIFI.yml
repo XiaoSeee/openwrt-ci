@@ -25,7 +25,8 @@ env:
 
 jobs:
   Build:
-    runs-on: ubuntu-latest
+    # ImmortalWrt 初始化脚本尚不支持 Ubuntu 26.04，固定使用已验证的 24.04。
+    runs-on: ubuntu-24.04
 
     steps:
     - name: Check Server Performance(检查服务器性能)
