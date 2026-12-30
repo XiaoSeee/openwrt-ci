@@ -129,6 +129,7 @@ jobs:
         make defconfig
         # 检查实际解析结果，避免上游删除选项后静默构建出错误的固件。
         for option in TARGET_qualcommax_ipq60xx_DEVICE_zn_m2 USE_APK SIGNED_PACKAGES PACKAGE_luci-app-openclash \
+          IPQ_MEM_PROFILE_1024 KERNEL_DEBUG_FS PACKAGE_kmod-nf-conntrack-netlink \
           PACKAGE_kmod-qca-nss-ecm PACKAGE_kmod-qca-nss-drv-pppoe PACKAGE_nss-firmware-ipq60xx; do
           grep -Fx "CONFIG_$option=y" .config
         done
@@ -186,7 +187,7 @@ jobs:
         set -eo pipefail
         cd "$FIRMWARE_PATH"
         # 以装入镜像的包为准，检查有线加速、代理及软件包管理器。
-        for pkg in apk-openssl luci-app-openclash ruby ruby-yaml kmod-nft-tproxy kmod-tun \
+        for pkg in apk-openssl conntrack ss ip-bridge luci-app-openclash ruby ruby-yaml kmod-nft-tproxy kmod-tun \
           kmod-qca-nss-dp kmod-qca-nss-drv kmod-qca-nss-drv-pppoe kmod-qca-nss-ecm nss-firmware-ipq60xx; do
           grep "^$pkg - " *-zn_m2.manifest
         done
